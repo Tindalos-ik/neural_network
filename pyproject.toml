@@ -22,6 +22,8 @@ dependencies = [
     "seaborn>=0.13.2,<0.14",
     "thop>=0.1.1,<0.2",
     "pycocotools>=2.0.10,<3",
+    "sentencepiece==0.2.1",
+    "sacrebleu==2.5.1",
 ]
 
 [tool.uv]
