@@ -77,7 +77,7 @@ $$
 \log P_\theta(x_i\mid\tilde X)
 $$
 
-**适用场景**，Decoder-only 擅长提取输入文本的上下文语义表示
+**适用场景**，Encoder-only 擅长提取输入文本的上下文语义表示
 * 文本分类
 * 情感分析
 * 命名实体识别
@@ -106,6 +106,404 @@ flowchart TD
     I --> J[LM Head]
     J --> K[Next Token]
 ```
+
+这个架构包含三种 Attention
+* Encoder Self-Attention
+* Decoder Self-Attention
+* Cross-Attention
+
+
+**适用场景**：适合输入序列到输出序列的转换任务，例如
+* 机器翻译
+* 文本摘要
+* 文本改写
+* 生成式问答
+
+
+#### Decoder-only 架构
+
+这是许多现代 LLM 采用的架构
+代表模型，GPT 系列，LLaMA 系列，Qwen 系列等等
+
+
+**网络结构**
+
+Decoder-only 不再设置独立的 Encoder，因此也不需要连接 Encoder 的 Cross-Attention
+
+其核心结构只需要
+* Casual Self-Attention 因果自注意力机制
+* Feed-Forward Network
+* Normalization
+* Residual Connection
+
+
+现代 Decoder-only 并不只是将原始 Transformer 的 Encoder 删除，它还有很多改进，例如 RMSNorm，RoPE，SwiGLU，GQA 等
+
+
+**训练目标**：Next Token Prediction
+
+Decoder 使用自回归语言建模，也就是我们常说的 Next Token Predection，比如一条训练数据
+
+```text
+I love machine learning <EOS>
+```
+
+构造输入与训练标签
+
+```python
+inputs = ["I", "love", "machine", "learning"]
+labels = ["love", "machine", "learning", "<EOS>"]
+```
+
+建模的还是条件概率
+$$
+P_\theta(x_1,x_2,\ldots,x_T)
+=\prod_{t=1}^{T}P_\theta(x_t\mid x_{<t})
+$$
+取负对数，得到损失函数
+$$
+\mathcal L_{\text{CLM}}
+=
+-\sum_{t=1}^{T}
+\log P_\theta(x_t\mid x_{<t})
+$$
+
+
+>Decoder-only 如何完成 Encoder-Decoder 的任务？没有 Encoder，它如何理解输入文本？
+
+答案是，将输入和输出统一组织成同一个 token 序列，从而，模型不需要将输入文本单独交给 Encoder，而是直接将其作为生成答案的前缀
+
+于是，现代 LLM 能够通过统一的文本生成接口完成多种任务，这些任务最终都可以转化为预测下一个 token
+
+
+为什么现代 LLM 普遍采用 Decoder-only？
+* 统一任务形式：不需要针对每一种任务单独设计网络结构，只需要通过 Prompt 将任务转换为文本生成问题，就可以使用同一个模型处理不同任务
+* 适合大规模自监督预训练：互联网上的大量文本本身就可以作为训练数据，不需要人工构造大量输入和输出的配对数据，因为文本中的下一个 token 就是天然的训练标签
+* 网络结构更加统一，有利于模型规模扩展和工程优化
+* 适合开放式文本生成
+* 适合上下文学习：允许模型通过输入序列中的示例理解任务
+
+
+**总结**
+
+现代 Decoder-only LLM 的核心思想是：将任务指令，输入数据，历史对话以及生成结果统一标识为一个 token 序列，通过因果自注意力提取上下文信息，并通过自回归语言建模预测下一个 token
+
+
+### Decoder-only 架构的整体工作流程
+
+这一节，我们以 LLaMA 风格的现代 Dense Decoder-only LLM 为例，分析模型的网络结构，数据流动，张量维度变化，以及训练和推理过程
+
+
+#### 整体网络结构
+
+现代 Decoder-only LLM 主要由四个部分组成
+* Token Embedding：将 Token ID 转换为向量
+* Transformer Blocks：提取上下文信息，进行特征变换
+* Final Normalization：对最终隐藏状态进行归一化
+* LM Head：将隐藏状态映射到词表空间，得到预测分数
+
+```mermaid
+flowchart TD
+    A[Input Token IDs] --> B[Token Embedding]
+    B --> C[Transformer Block 1]
+    C --> D[Transformer Block 2]
+    D --> E[...]
+    E --> F[Transformer Block N]
+    F --> G[Final RMSNorm]
+    G --> H[LM Head]
+    H --> I[Logits]
+    I --> J[Softmax]
+    J --> K[Token Probability Distribution]
+```
+
+比较一下
+
+| 组件 | 原始 Transformer | 现代 LLaMA 风格 |
+|---|---|---|
+| 整体架构 | Encoder-Decoder | Decoder-only |
+| 位置编码 | 正弦余弦位置编码 | RoPE |
+| 归一化位置 | Post-Norm | Pre-Norm |
+| 归一化方式 | LayerNorm | RMSNorm |
+| 注意力机制 | MHA | MHA 或 GQA |
+| 前馈网络 | ReLU FFN | SwiGLU FFN |
+| Cross-Attention | 有 | 无 |
+| 最终归一化 | 无独立 Final Norm | RMSNorm |
+
+
+#### Transformer Block
+
+这是整个 LLM 最核心的计算单元，一个典型的 LLaMA 风格的 Transformer Block 如下
+
+```mermaid
+flowchart TD
+    X[Input Hidden States] --> N1[RMSNorm]
+    N1 --> A[Causal Self-Attention]
+    A --> ADD1((Add))
+    X --> ADD1
+
+    ADD1 --> N2[RMSNorm]
+    N2 --> F[SwiGLU FFN]
+    F --> ADD2((Add))
+    ADD1 --> ADD2
+
+    ADD2 --> Y[Output Hidden States]
+```
+
+每个 Transformer 包含两个子层
+* Attention 子层，负责不同 token 之间的信息交互
+* FFN 子层：负责对每个 token 的特征进行非线性变换
+
+每个子层前都有 RMSNorm，子层外部都有残差连接，这就是 Pre-Norm 结构
+
+
+### Post-Norm 与 Pre-Norm
+
+原始 Transformer 采用 Post-Norm，而现代大语言模型很多采用 Pre-Norm
+
+前者是先进行子层计算，然后残差连接，最后归一化，后者是先归一化，再子层计算，最后残差相加
+
+也就是归一化的位置不同，这带来了什么？容易训练深层神经网络，为什么
+
+先进行归一化，这样梯度反向传播的时候，残差连接的那个梯度可以完好的传递下来，而不会经过归一化的衰减
+
+
+所以，最后一个 Transformer Block 和 LM Head 之间要增加一个 Final Norm，有助于控制 LM Head 输入的数值尺度，虽然 Final Norm 本身仍然会影响反向传播，但它不会破坏 Transformer Blocks 之间已经建立的恒等残差路径
+
+
+### RMSNorm
+
+前面我们知道了归一化层放在哪里，现在我们解决归一化层如何计算的问题
+
+原始 Transformer 使用 LayerNorm 作为归一化层的计算，对每个 token 的隐藏向量独立进行归一化，而不是对整个 Batch 进行归一化
+
+而现代 Transformer 使用 RNSNorm
+
+它的核心思想是：归一化不一定需要将数据的均值调整为0，只控制数据的整体尺度，也可以实现有效的归一化，因此，RMSNorm 不再计算均值和中心化方差，而是直接计算均方根
+
+
+#### 均方根
+
+对于向量
+$$
+x
+ = (x_1, x_2, ..., x_d)
+$$
+均方根定义为
+$$
+\operatorname{RMS}(x)
+=
+\sqrt{\frac{1}{d}\sum_{i=1}^{d}x_i^2}
+$$
+平方 → 求平均 → 开平方
+
+
+#### **RMSNorm** 的计算公式
+
+首先计算归一化结果
+$$
+\hat x_i=
+\frac{x_i}{\sqrt{\frac{1}{d}\sum_{j=1}^{d}x_j^2+\epsilon}}
+$$
+然后进行可学习的缩放
+$$
+y_i = \gamma_i \hat x_i
+$$
+写成向量形式
+$$
+\operatorname{RMSNorm}(x)
+=
+\gamma\odot
+\frac{x}{
+\sqrt{\frac{1}{d}\sum_{i=1}^{d}x_i^2+\epsilon}
+}
+$$
+典型的 LLaMA 风格 RMSNorm 只包含可学习的缩放参数 $\gamma$，不包含偏移参数 $\beta$
+
+
+#### 均方根与方差的关系
+
+经过推导可以得到
+$$
+\operatorname{RMS}(x)=\sqrt{\sigma^2+\mu^2}  
+$$
+也就是
+* 标准差衡量数据相对于均值的波动程度
+* 均方根同时考虑数据的波动程度和均值的大小
+
+
+### 现代 FFN
+
+现代 LLM 对 FFN 的改进主要体现在两个方面：激活函数的改进，以及门控机制的引入
+
+我们按照一下知识依赖关系展开
+
+```mermaid
+flowchart LR
+    A[ReLU FFN] --> B[GELU FFN]
+    A --> C[SiLU]
+    A --> D[GLU 门控机制]
+    C --> E[SwiGLU]
+    D --> E
+    E --> F[现代 LLM FFN]
+```
+
+
+原始 Transformer 中的 FFN 是一个包含两层线性变换的全连接神经网络，其中用的激活函数是 ReLU
+它存在一些局限性
+* 所有负数输入直接置零
+* 负数区域的梯度为0
+* 零点处不光滑
+* 某些神经元可能长期处于负数区域，出现 Dying ReLU 问题
+
+
+#### GELU激活函数
+
+全称 Gaussian Error Linear Unit，即高斯误差线性单元
+
+数学定义
+$$
+GELU(x) = x \Phi(x)
+$$
+其中，$\Phi(x)$ 是标准正太分布的累计分布函数
+$$
+\Phi(x)=
+\frac{1}{\sqrt{2\pi}}
+\int_{-\infty}^{x}e^{-t^2/2}\,dt
+$$
+因为
+$$
+0 < \Phi(x) < 1
+$$
+所以 GELU 可以理解为根据输入的大小，动态决定保留多少原始特征，相比 ReLU，GELU 不会直接将所有负数截断为0，而是进行平滑抑制
+
+
+在计算机中，为了避免直接计算积分，通过使用近似公式
+$$
+\operatorname{GELU}(x)\approx\frac{x}{2}\left[1+\tanh\left(\sqrt{\frac{2}{\pi}}(x+0.044715x^3)\right)\right]
+$$
+Pytorch已经提供了相关实现
+```python
+nn.GELU(approximate="tanh")
+```
+
+
+
+#### SiLU 激活函数
+
+全称，Sigmoid Lineaer Unit
+
+数学定义
+$$
+\operatorname{SiLU}(x)
+=x\sigma(x)
+=\frac{x}{1+e^{-x}}
+$$
+计算思想和 GELU 类似，原始特征乘以一个由自身决定的保留系数
+
+
+#### 门控机制
+
+普通 FFN 只有一条特征变换路径，假设我们能够额外学习一个变量，用于控制每个中间特征应该被保留，抑制还是增强
+
+```mermaid
+flowchart TD
+    X[Input] --> U[特征投影]
+    X --> G[门控投影]
+    G --> S[Sigmoid]
+    U --> M((逐元素相乘))
+    S --> M
+    M --> Y[门控后的特征]
+```
+
+也就是，一条分支负责生成特征，另一条分支负责控制这些特征如何通过
+
+
+门控机制与激活函数挺像的，SiLU 本身也有类似的思想，但是双分支门控机制可以使用两套独立的参数，更灵活
+
+$$
+h=\sigma(xW_g)\odot(xW_u)
+$$
+$W_g$ 就是门控的参数矩阵
+
+
+#### GLU 
+
+全称，Gated Linear Unit，即门控线性单元
+
+数学定义
+$$
+\operatorname{GLU}(x)
+=
+(xW_u+b_u)
+\odot
+\sigma(xW_g+b_g)
+$$
+两个分支分别称为
+* Up Projection 特征投影分支
+* Gate Projection 门控投影分支
+
+
+GLU 本身只负责生成门控后的中间特征，为了构成 Transformer 中的 FFN，还需要一个 Down Projection，将中间维度映射回隐藏维度
+
+```mermaid
+flowchart TD
+    X["Input (B, T, d_model)"]
+
+    X --> U["Up Projection"]
+    X --> G["Gate Projection"]
+
+    G --> S[Sigmoid]
+
+    U --> M((Multiply))
+    S --> M
+
+    M --> D[Down Projection]
+    D --> Y["Output (B, T, d_model)"]
+```
+
+
+#### SwiGLU 现代 LLM 的 FFN
+
+SwiGLU 是现代许多 LLM 采用的前馈网络结构
+
+数学公式
+$$
+\operatorname{FFN}_{\text{SwiGLU}}(x)
+=\left[\operatorname{SiLU}(xW_g)\odot(xW_u)\right]W_d
+$$
+SiLU 激活函数可以让门控分支对特征执行
+* 抑制
+* 增强
+* 符号翻转
+* 接近 0 的关闭操作
+
+
+### 现代 Transformer Block 的完整结构
+
+```mermaid
+flowchart TD
+    X["Input Hidden States"] --> N1[RMSNorm]
+    N1 --> A["Causal Self-Attention"]
+    A --> R1((Add))
+    X --> R1
+
+    R1 --> N2[RMSNorm]
+    N2 --> F["SwiGLU FFN"]
+    F --> R2((Add))
+    R1 --> R2
+
+    R2 --> Y["Output Hidden States"]
+
+    style N1 fill:#fef3c7,color:#92400e
+    style N2 fill:#fef3c7,color:#92400e
+    style A fill:#dbeafe,color:#1e40af
+    style F fill:#dcfce7,color:#166534
+```
+
+
+
+
+## 现代位置编码 RoPE
 
 
 

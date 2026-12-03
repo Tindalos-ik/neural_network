@@ -117,6 +117,7 @@ uv run python transformer/translation/translate.py "How are you today?"
 * 数据集有问题，单单训练集第一条就有语义错配，译文的原文不匹配，然后英文还存在一定的乱码
 * 长句可能被 60 token 的上限截断
 * 解码策略：当前是 贪心解码，可以尝试 束搜索
+* 也有可能是训练轮数太少太少，只有五轮的原因，没办法时间太长了
 
 
 
