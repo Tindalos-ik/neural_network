@@ -505,6 +505,192 @@ flowchart TD
 
 ## 现代位置编码 RoPE
 
+原始 Transformer 中，我们通过将正弦位置编码与 Token Embedding 相加，为模型引入位置信息，但在现代 LLM 中，通常再采用这种方式，而是通过 RoPE 在 Attention 内部引入位置信息
+
+要理解这种改变，我们首先要弄清楚两个问题
+* 绝对位置与相对位置有什么区别
+* 为什么可以直接在 Attention 内部引入位置信息
+
+
+### 相对位置编码
+
+原始 Transformer 使用的正弦位置编码就是一种绝对位置编码，其核心思想是为每个位置生成一个位置向量，然后让它与 Token Embedding 相加
+
+绝对位置编码主要有两种实现方式
+* 可学习的绝对位置编码
+* 固定的正弦位置编码
+
+
+相对位置对于语言建模是很重要的，语言种大量的语法关系，修饰关系和局部依赖关系，不会因为句子整体向后移动几个位置而发生根本改变
+
+
+而Attention 本身就是在计算两个 Token 之间的关系，那么我们可以考虑直接在 Attention 中引入相对位置信息
+
+原始注意力分数
+$$
+s_{ij}=\frac{q_ik_j^T}{\sqrt{d_k}}
+$$
+它主要表示内容相关性
+
+一种最直接的改进方法是增加相对位置偏置
+$$
+s_{ij}=\frac{q_ik_j^T}{\sqrt{d_k}} + b_{j-i}
+$$
+最终 Attention 计算为
+$$
+a_{ij}
+=
+\operatorname{Softmax}_j
+\left(
+\frac{q_ik_j^T}{\sqrt{d_k}}
++b_{j-i}+M_{ij}
+\right)
+$$
+```mermaid
+flowchart TD
+    Q[Query] --> S[Content Attention Score]
+    K[Key] --> S
+
+    I[Query Position i] --> R["Relative Position: j - i"]
+    J[Key Position j] --> R
+
+    R --> B[Relative Position Bias]
+
+    S --> A((Add))
+    B --> A
+    M[Causal Mask] --> A
+
+    A --> SM[Softmax]
+    SM --> W[Attention Weights]
+
+    V[Value] --> O[Weighted Sum]
+    W --> O
+```
+
+
+### RoPE 旋转位置编码
+
+关于位置编码，有几种思路
+* 在输入层引入位置，然后正常计算 QKV
+* 在注意力分数中引入位置
+
+还有第三种，直接根据位置变换 Query 和 Key，使它们的内积天然具有相对位置性质
+
+这就是 RoPE 的核心思想：根据 Token 所处的位置，对 Query 和 Key 向量进行不同角度的旋转，使注意力计算能够感知 Token 之间的相对位置
+
+原始 Transformer 将位置编码直接加到 Token Embedding 上，而 RoPE 则作用于每一层 Attention 内部
+
+```mermaid
+flowchart TD
+    X[Input Hidden States] --> Q[Query Projection]
+    X --> K[Key Projection]
+    X --> V[Value Projection]
+
+    Q --> RQ[RoPE]
+    K --> RK[RoPE]
+
+    P[Position IDs] --> RQ
+    P --> RK
+
+    RQ --> A[Scaled Dot-Product Attention]
+    RK --> A
+    V --> A
+
+    A --> O[Output Projection]
+```
+
+$$
+Q=XW_Q,\quad K=XW_K,\quad V=XW_V
+\\
+\widetilde Q=\operatorname{RoPE}(Q)
+\\
+\widetilde K=\operatorname{RoPE}(K)
+\\
+O=\operatorname{Attention}(\widetilde Q,\widetilde K,V)
+$$
+
+#### 二维向量旋转
+
+我们先假设一个 Query 向量只有两个维度，如果希望将这个向量逆时针旋转 $\theta$ 角度，只需要乘以一个旋转矩阵
+$$
+\begin{bmatrix}
+\cos\theta&-\sin\theta\\
+\sin\theta&\cos\theta
+\end{bmatrix}
+$$
+
+旋转后的向量为
+$$
+\begin{cases}
+x_1'=x_1\cos\theta-x_2\sin\theta\\
+x_2'=x_1\sin\theta+x_2\cos\theta
+\end{cases}
+$$
+旋转具有两个重要性质
+* 向量的长度不变
+* 两个向量同时旋转相同角度，它们之间的夹角和内积保持不变
+
+
+#### 旋转如何表示位置？
+
+对于位置 m 的 Token
+$$
+\theta_m = mw
+$$
+其中 $w$ 是每移动一个位置所增加的旋转角度，也称为旋转频率
+
+于是，假设 Query 位于位置 m，Key 位于 n
+分别进行旋转
+$$
+\widetilde q_m=R(m\omega)q_m
+\\ \widetilde k_n=R(n\omega)k_n
+$$
+计算旋转轴的内积
+$$
+\widetilde q_m^T\widetilde k_n
+=
+q_m^TR((n-m)\omega)k_n
+$$
+也就是，虽然 Q 和 K 分别按照绝对位置进行旋转，但计算内积时，位置相关的旋转角度只取决于两者的相对位置 $n-m$
+
+
+#### 高维向量的旋转
+
+每个 Attention Head 的 Query 和 Key 都是 64 维向量，RoPE 的解决方法是，将高维向量划分成多个二维子空间，每个子空间独立进行旋转
+
+每个二维子空间设置不同的旋转频率，从而进行有效区分
+$$
+\omega_k=\frac{1}{10000^{2k/d_h}}
+$$
+
+至此，RoPE 的整个工作过程可以归纳为
+
+```mermaid
+flowchart TD
+    P[Token Position] --> F[计算不同旋转频率]
+    F --> C[计算 Sin 和 Cos]
+
+    Q[Query] --> G1[划分二维子空间]
+    K[Key] --> G2[划分二维子空间]
+
+    C --> R1[旋转 Query]
+    C --> R2[旋转 Key]
+
+    G1 --> R1
+    G2 --> R2
+
+    R1 --> A[计算 Attention Score]
+    R2 --> A
+
+    A --> S[Softmax]
+    S --> O[加权聚合 Value]
+```
+
+
+
+
+
+
 
 
 
